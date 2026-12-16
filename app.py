@@ -9,10 +9,10 @@ import streamlit as st
 from PIL import Image
 
 try:
-    from groq import Groq
-    HAS_GROQ = True
+    from openai import OpenAI
+    HAS_OPENAI = True
 except ImportError:
-    HAS_GROQ = False
+    HAS_OPENAI = False
 
 st.set_page_config(
     page_title="Live Insight Report Builder (TikTok & Shopee)",
@@ -440,7 +440,7 @@ def parse_shopee_product_text(raw_text: str) -> list[dict]:
 
 
 # ==========================================
-# AUTO-EXTRACT SCREENSHOT VIA GROQ VISION
+# AUTO-EXTRACT SCREENSHOT VIA OPENROUTER VISION (GRATIS)
 # ==========================================
 
 TIKTOK_EXTRACTION_PROMPT = """
@@ -601,36 +601,19 @@ def merge_extracted_dicts(base: dict, incoming: dict) -> dict:
     return base
 
 
-def get_active_groq_vision_models(client: Groq) -> list[str]:
-    candidates = [
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "llama-3.2-90b-vision-preview",
-        "llama-3.2-11b-vision-preview",
-    ]
-    try:
-        available = [m.id for m in client.models.list().data]
-        vision_keywords = ("vision", "llama-4", "scout", "maverick", "pixtral", "vl")
-        live_vision = [
-            mid for mid in available
-            if any(kw in mid.lower() for kw in vision_keywords)
-        ]
-        # Urutkan prioritas model terbaik yang benar-benar aktif di akun Groq saat ini
-        ordered = [m for m in candidates if m in live_vision]
-        for m in live_vision:
-            if m not in ordered:
-                ordered.append(m)
-        if ordered:
-            return ordered
-    except Exception:
-        pass
-    return candidates
-
-
 def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
-    client = Groq(api_key=api_key)
+    client = OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=api_key,
+    )
     prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
-    vision_models = get_active_groq_vision_models(client)
+    free_vision_models = [
+        "google/gemini-2.0-flash-exp:free",
+        "qwen/qwen2.5-vl-72b-instruct:free",
+        "meta-llama/llama-3.2-11b-vision-instruct:free",
+        "mistralai/mistral-small-3.1-24b-instruct:free",
+        "openrouter/free",
+    ]
 
     batch_size = 4
     merged_result = {"overview_snapshots": []}
@@ -648,7 +631,7 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
 
         last_err = None
         batch_done = False
-        for model_name in vision_models:
+        for model_name in free_vision_models:
             for _ in range(2):
                 try:
                     response = client.chat.completions.create(
@@ -656,11 +639,13 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
                         messages=[{"role": "user", "content": content_parts}],
                         temperature=0.0,
                         max_tokens=2048,
-                        response_format={"type": "json_object"},
                     )
                     raw_text = response.choices[0].message.content.strip()
                     raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
                     raw_text = re.sub(r"\s*```$", "", raw_text)
+                    match_json = re.search(r"\{.*\}", raw_text, flags=re.DOTALL)
+                    if match_json:
+                        raw_text = match_json.group(0)
                     parsed_batch = json.loads(raw_text)
                     merged_result = merge_extracted_dicts(merged_result, parsed_batch)
                     batch_done = True
@@ -668,9 +653,9 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
                 except Exception as e:
                     last_err = e
                     err_str = str(e).lower()
-                    if "model_not_found" in err_str or "does not exist" in err_str or "not support" in err_str:
+                    if any(k in err_str for k in ("404", "400", "not found", "decommissioned", "no endpoints")):
                         break
-                    if "429" in err_str or "503" in err_str or "rate_limit" in err_str:
+                    if "429" in err_str or "503" in err_str or "rate" in err_str:
                         time.sleep(3)
                         continue
                     raise e
@@ -866,16 +851,16 @@ for s_idx in range(1, 6):
 # SIDEBAR: API KEY (SECRETS / MANUAL) & PANDUAN
 # ==========================================
 
-secret_api_key = get_secret_safe("GROQ_API_KEY") or get_secret_safe("GEMINI_API_KEY")
+secret_api_key = get_secret_safe("OPENROUTER_API_KEY") or get_secret_safe("GEMINI_API_KEY")
 
 with st.sidebar:
     st.markdown("### Pengaturan Auto-Extract")
     if secret_api_key:
         api_key = secret_api_key
-        st.success("Groq Vision API Key aktif dari Brankas Secrets.")
+        st.success("OpenRouter Vision API Key aktif dari Brankas Secrets.")
     else:
         api_key = st.text_input(
-            "Groq API Key (gsk_...)",
+            "OpenRouter API Key (sk-or-v1-...)",
             type="password",
             help="Isi jika belum disimpan di st.secrets.",
         )
@@ -961,10 +946,10 @@ with st.expander(f"Upload Screenshot Dashboard {st.session_state['platform']}", 
         accept_multiple_files=True,
     )
     if st.button("Ekstrak Angka dari Screenshot", type="primary"):
-        if not HAS_GROQ:
-            st.error("Library groq belum terpasang. Pastikan 'groq' ada di requirements.txt")
+        if not HAS_OPENAI:
+            st.error("Library openai belum terpasang. Pastikan 'openai' ada di requirements.txt")
         elif not api_key:
-            st.warning("Masukkan Groq API Key (gsk_...) di sidebar kiri atau di Secrets.")
+            st.warning("Masukkan OpenRouter API Key (sk-or-v1-...) di sidebar kiri atau di Secrets.")
         elif not uploaded_imgs:
             st.warning("Pilih minimal 1 gambar screenshot dashboard terlebih dahulu.")
         else:
