@@ -608,29 +608,30 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
     )
     prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
     free_vision_models = [
-        "google/gemini-2.0-flash-exp:free",
-        "qwen/qwen2.5-vl-72b-instruct:free",
-        "meta-llama/llama-3.2-11b-vision-instruct:free",
+        "nvidia/nemotron-nano-12b-v2-vl:free",
+        "google/gemma-3-27b-it:free",
         "mistralai/mistral-small-3.1-24b-instruct:free",
+        "qwen/qwen2.5-vl-72b-instruct:free",
+        "google/gemini-2.0-flash-exp:free",
         "openrouter/free",
     ]
 
-    batch_size = 4
+    # Proses per 1 gambar agar kompatibel dengan semua model vision gratis OpenRouter
     merged_result = {"overview_snapshots": []}
 
-    for start_idx in range(0, len(uploaded_files), batch_size):
-        batch = uploaded_files[start_idx:start_idx + batch_size]
-        content_parts = [{"type": "text", "text": prompt}]
-        for f in batch:
-            f.seek(0)
-            b64 = encode_image_b64(f)
-            content_parts.append({
+    for f in uploaded_files:
+        f.seek(0)
+        b64 = encode_image_b64(f)
+        content_parts = [
+            {"type": "text", "text": prompt},
+            {
                 "type": "image_url",
                 "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-            })
+            },
+        ]
 
         last_err = None
-        batch_done = False
+        img_done = False
         for model_name in free_vision_models:
             for _ in range(2):
                 try:
@@ -640,29 +641,39 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
                         temperature=0.0,
                         max_tokens=2048,
                     )
-                    raw_text = response.choices[0].message.content.strip()
+                    if not response.choices or not response.choices[0].message:
+                        last_err = ValueError(f"Model {model_name} mengembalikan respons kosong.")
+                        break
+                    msg_content = response.choices[0].message.content
+                    if not msg_content or not str(msg_content).strip():
+                        last_err = ValueError(f"Model {model_name} tidak mengembalikan teks JSON.")
+                        break
+
+                    raw_text = str(msg_content).strip()
                     raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
                     raw_text = re.sub(r"\s*```$", "", raw_text)
                     match_json = re.search(r"\{.*\}", raw_text, flags=re.DOTALL)
-                    if match_json:
-                        raw_text = match_json.group(0)
-                    parsed_batch = json.loads(raw_text)
-                    merged_result = merge_extracted_dicts(merged_result, parsed_batch)
-                    batch_done = True
+                    if not match_json:
+                        last_err = ValueError(f"Model {model_name} tidak mengembalikan format JSON.")
+                        break
+
+                    parsed_single = json.loads(match_json.group(0))
+                    merged_result = merge_extracted_dicts(merged_result, parsed_single)
+                    img_done = True
                     break
                 except Exception as e:
                     last_err = e
                     err_str = str(e).lower()
-                    if any(k in err_str for k in ("404", "400", "not found", "decommissioned", "no endpoints")):
+                    if any(k in err_str for k in ("404", "400", "not found", "decommissioned", "no endpoints", "image", "multimodal")):
                         break
                     if "429" in err_str or "503" in err_str or "rate" in err_str:
                         time.sleep(3)
                         continue
-                    raise e
-            if batch_done:
+                    break
+            if img_done:
                 break
 
-        if not batch_done and last_err:
+        if not img_done and last_err:
             raise last_err
 
     return merged_result
