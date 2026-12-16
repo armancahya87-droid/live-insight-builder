@@ -601,23 +601,52 @@ def merge_extracted_dicts(base: dict, incoming: dict) -> dict:
     return base
 
 
+def get_live_openrouter_vision_models(client: OpenAI) -> list[str]:
+    try:
+        models_resp = client.models.list()
+        vision_free = []
+        for m in models_resp.data:
+            mid = getattr(m, "id", "")
+            if not mid.endswith(":free") or mid == "openrouter/free":
+                continue
+            raw_m = m.model_dump() if hasattr(m, "model_dump") else {}
+            arch = raw_m.get("architecture") or {}
+            input_mods = arch.get("input_modalities") or []
+            modality_str = str(arch.get("modality", "")).lower()
+            if "image" in input_mods or "image" in modality_str:
+                vision_free.append(mid)
+
+        # Prioritaskan model ukuran besar/kuat terlebih dahulu jika tersedia
+        priority_keywords = ("gemini", "qwen", "gemma", "mistral", "llama", "nemotron")
+        vision_free.sort(
+            key=lambda x: next(
+                (i for i, kw in enumerate(priority_keywords) if kw in x.lower()),
+                len(priority_keywords),
+            )
+        )
+        if vision_free:
+            return vision_free
+    except Exception:
+        pass
+
+    return [
+        "google/gemma-3-27b-it:free",
+        "mistralai/mistral-small-3.1-24b-instruct:free",
+        "nvidia/nemotron-nano-12b-v2-vl:free",
+        "qwen/qwen2.5-vl-72b-instruct:free",
+    ]
+
+
 def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
     client = OpenAI(
         base_url="https://openrouter.ai/api/v1",
         api_key=api_key,
     )
     prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
-    free_vision_models = [
-        "nvidia/nemotron-nano-12b-v2-vl:free",
-        "google/gemma-3-27b-it:free",
-        "mistralai/mistral-small-3.1-24b-instruct:free",
-        "qwen/qwen2.5-vl-72b-instruct:free",
-        "google/gemini-2.0-flash-exp:free",
-        "openrouter/free",
-    ]
+    free_vision_models = get_live_openrouter_vision_models(client)
 
-    # Proses per 1 gambar agar kompatibel dengan semua model vision gratis OpenRouter
     merged_result = {"overview_snapshots": []}
+    errors_log = []
 
     for f in uploaded_files:
         f.seek(0)
@@ -630,7 +659,6 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
             },
         ]
 
-        last_err = None
         img_done = False
         for model_name in free_vision_models:
             for _ in range(2):
@@ -642,11 +670,11 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
                         max_tokens=2048,
                     )
                     if not response.choices or not response.choices[0].message:
-                        last_err = ValueError(f"Model {model_name} mengembalikan respons kosong.")
+                        errors_log.append(f"{model_name}: respons kosong")
                         break
                     msg_content = response.choices[0].message.content
                     if not msg_content or not str(msg_content).strip():
-                        last_err = ValueError(f"Model {model_name} tidak mengembalikan teks JSON.")
+                        errors_log.append(f"{model_name}: teks kosong")
                         break
 
                     raw_text = str(msg_content).strip()
@@ -654,7 +682,7 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
                     raw_text = re.sub(r"\s*```$", "", raw_text)
                     match_json = re.search(r"\{.*\}", raw_text, flags=re.DOTALL)
                     if not match_json:
-                        last_err = ValueError(f"Model {model_name} tidak mengembalikan format JSON.")
+                        errors_log.append(f"{model_name}: bukan JSON")
                         break
 
                     parsed_single = json.loads(match_json.group(0))
@@ -662,10 +690,9 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
                     img_done = True
                     break
                 except Exception as e:
-                    last_err = e
-                    err_str = str(e).lower()
-                    if any(k in err_str for k in ("404", "400", "not found", "decommissioned", "no endpoints", "image", "multimodal")):
-                        break
+                    err_msg = str(e)
+                    errors_log.append(f"{model_name}: {err_msg[:120]}")
+                    err_str = err_msg.lower()
                     if "429" in err_str or "503" in err_str or "rate" in err_str:
                         time.sleep(3)
                         continue
@@ -673,8 +700,9 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
             if img_done:
                 break
 
-        if not img_done and last_err:
-            raise last_err
+        if not img_done:
+            detail = " | ".join(errors_log[-3:]) if errors_log else "Tidak ada model vision gratis yang merespons."
+            raise RuntimeError(f"Semua model vision gratis sedang sibuk/gagal ({detail})")
 
     return merged_result
 
