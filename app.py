@@ -601,11 +601,37 @@ def merge_extracted_dicts(base: dict, incoming: dict) -> dict:
     return base
 
 
+def get_active_groq_vision_models(client: Groq) -> list[str]:
+    candidates = [
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "llama-3.2-90b-vision-preview",
+        "llama-3.2-11b-vision-preview",
+    ]
+    try:
+        available = [m.id for m in client.models.list().data]
+        vision_keywords = ("vision", "llama-4", "scout", "maverick", "pixtral", "vl")
+        live_vision = [
+            mid for mid in available
+            if any(kw in mid.lower() for kw in vision_keywords)
+        ]
+        # Urutkan prioritas model terbaik yang benar-benar aktif di akun Groq saat ini
+        ordered = [m for m in candidates if m in live_vision]
+        for m in live_vision:
+            if m not in ordered:
+                ordered.append(m)
+        if ordered:
+            return ordered
+    except Exception:
+        pass
+    return candidates
+
+
 def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
     client = Groq(api_key=api_key)
     prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
+    vision_models = get_active_groq_vision_models(client)
 
-    # Groq Vision menerima maksimal 5 gambar per request; pecah per batch 4 gambar agar aman
     batch_size = 4
     merged_result = {"overview_snapshots": []}
 
@@ -621,29 +647,37 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
             })
 
         last_err = None
-        for _ in range(3):
-            try:
-                response = client.chat.completions.create(
-                    model="meta-llama/llama-4-scout-17b-16e-instruct",
-                    messages=[{"role": "user", "content": content_parts}],
-                    temperature=0.0,
-                    max_tokens=2048,
-                    response_format={"type": "json_object"},
-                )
-                raw_text = response.choices[0].message.content.strip()
-                raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-                raw_text = re.sub(r"\s*```$", "", raw_text)
-                parsed_batch = json.loads(raw_text)
-                merged_result = merge_extracted_dicts(merged_result, parsed_batch)
-                last_err = None
+        batch_done = False
+        for model_name in vision_models:
+            for _ in range(2):
+                try:
+                    response = client.chat.completions.create(
+                        model=model_name,
+                        messages=[{"role": "user", "content": content_parts}],
+                        temperature=0.0,
+                        max_tokens=2048,
+                        response_format={"type": "json_object"},
+                    )
+                    raw_text = response.choices[0].message.content.strip()
+                    raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
+                    raw_text = re.sub(r"\s*```$", "", raw_text)
+                    parsed_batch = json.loads(raw_text)
+                    merged_result = merge_extracted_dicts(merged_result, parsed_batch)
+                    batch_done = True
+                    break
+                except Exception as e:
+                    last_err = e
+                    err_str = str(e).lower()
+                    if "model_not_found" in err_str or "does not exist" in err_str or "not support" in err_str:
+                        break
+                    if "429" in err_str or "503" in err_str or "rate_limit" in err_str:
+                        time.sleep(3)
+                        continue
+                    raise e
+            if batch_done:
                 break
-            except Exception as e:
-                last_err = e
-                if "429" in str(e) or "503" in str(e) or "rate_limit" in str(e).lower():
-                    time.sleep(3)
-                    continue
-                raise e
-        if last_err:
+
+        if not batch_done and last_err:
             raise last_err
 
     return merged_result
