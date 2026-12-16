@@ -31,7 +31,6 @@ def get_secret_safe(key_name: str, default_val: str = "") -> str:
 
 def check_password_gate():
     expected_pw = get_secret_safe("APP_PASSWORD")
-    # Jika APP_PASSWORD belum diset di secrets.toml lokal, tetap lolos untuk tes lokal
     if not expected_pw:
         return
 
@@ -245,7 +244,6 @@ def format_tanggal_id(d: date) -> str:
 
 
 def parse_num(val, is_percentage: bool = False) -> float:
-    """Mengubah string angka dashboard (Rp 23,570,504 / 966.480.871 / 15.51M / 109,4%) menjadi float."""
     if val is None:
         return 0.0
     if isinstance(val, (int, float)):
@@ -369,7 +367,6 @@ def section_badge(num: str, title: str, color: str = "#FE2C55"):
 
 
 def parse_tiktok_product_text(raw_text: str) -> list[dict]:
-    """Mem-parsing blok copy-paste tabel Product List dari TikTok Seller Center."""
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     items = []
     i = 0
@@ -400,13 +397,6 @@ def parse_tiktok_product_text(raw_text: str) -> list[dict]:
 
 
 def parse_shopee_product_text(raw_text: str) -> list[dict]:
-    """
-    Mem-parsing blok copy-paste tabel produk Shopee Live:
-    Baris 1: Nama Produk
-    Baris 2: Harga Jual (Rp...)
-    Baris 3: Klik Produk | Persentase Klik (%) | Pesanan | Produk Terjual | Penjualan (Rp...)
-    Mendukung multi-paste (Page 1 urut Klik + Page 1 urut Penjualan) dengan deduplikasi otomatis.
-    """
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     records = []
     i = 0
@@ -415,7 +405,6 @@ def parse_shopee_product_text(raw_text: str) -> list[dict]:
         line_price = lines[i + 1]
         line_metrics = lines[i + 2]
 
-        # Cek apakah baris 2 adalah harga jual (Rp...) dan baris 3 mengandung persentase (%)
         if re.match(r"(?i)^rp\s*[\d\.,]+$", line_price) and "%" in line_metrics:
             tokens = re.split(r"\t+|\s{2,}", line_metrics.strip())
             if len(tokens) < 5:
@@ -435,7 +424,6 @@ def parse_shopee_product_text(raw_text: str) -> list[dict]:
                 continue
         i += 1
 
-    # Gabungkan duplikat dari multi-paste
     merged = {}
     for rec in records:
         key = re.sub(r"\s+", " ", rec["name"]).strip().lower()
@@ -588,7 +576,12 @@ Keluarkan HANYA objek JSON murni tanpa markdown atau teks tambahan:
 
 
 def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
-    client = genai.Client(api_key=api_key)
+    # Mendukung baik key Vertex AI Express (AQ.Ab8RN6...) maupun AI Studio (AIzaSy...)
+    if api_key.startswith("AQ."):
+        client = genai.Client(vertexai=True, api_key=api_key)
+    else:
+        client = genai.Client(api_key=api_key)
+
     images = [Image.open(f) for f in uploaded_files]
     prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
 
@@ -596,7 +589,7 @@ def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> di
     for _ in range(3):
         try:
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model="gemini-2.5-flash",
                 contents=[prompt, *images],
             )
             raw_text = response.text.strip()
@@ -865,7 +858,6 @@ if st.session_state["num_shifts"] not in allowed_shifts:
 
 num_shifts = int(st.session_state["num_shifts"])
 
-# Auto-sync jam sesi keseluruhan dari jam shift 1 sampai shift terakhir
 if st.session_state.get("auto_sync_jam", True):
     shift_jams_now = [st.session_state[f"s{i}_jam"] for i in range(1, num_shifts + 1)]
     st.session_state["jam_sesi"] = derive_overall_jam(shift_jams_now, st.session_state["jam_sesi"])
@@ -1095,7 +1087,6 @@ def handle_product_paste():
 
         st.session_state["prod_parse_err"] = ""
 
-        # 1. Top 5 Clicked Shopee
         by_clicks = sorted(parsed_items, key=lambda x: (x["clicks"], x["gmv"]), reverse=True)
         top_clicked_items = [it for it in by_clicks if it["clicks"] > 0][:5]
         for i in range(1, 6):
@@ -1105,7 +1096,6 @@ def handle_product_paste():
             else:
                 st.session_state[f"sh_top_clicked_{i}"] = ""
 
-        # 2. Top 3 Sold Shopee
         by_sold = sorted(parsed_items, key=lambda x: (x["sold"], x["gmv"], x["clicks"]), reverse=True)
         top_sold_items = [it for it in by_sold if it["sold"] > 0][:3]
         for i in range(1, 4):
@@ -1116,7 +1106,6 @@ def handle_product_paste():
                 st.session_state[f"top_sold_{i}_name"] = ""
                 st.session_state[f"top_sold_{i}_qty"] = ""
 
-        # 3. Top 3 GMV Shopee
         by_gmv = sorted(parsed_items, key=lambda x: (x["gmv"], x["sold"], x["clicks"]), reverse=True)
         top_gmv_items = [it for it in by_gmv if it["gmv"] > 0][:3]
         for i in range(1, 4):
@@ -1380,7 +1369,6 @@ for idx in range(1, num_shifts + 1):
         "req": st.session_state[f"s{idx}_req"].strip(),
     })
 
-# Auto-sync Overview dari Shift Terakhir jika kotak Overview masih kosong
 indirect_gmv = parse_num(st.session_state["indirect_gmv"])
 direct_gmv = parse_num(st.session_state["direct_gmv"])
 views = parse_num(st.session_state["views"])
@@ -1769,7 +1757,6 @@ insight
 
 final_report = final_report.replace("—", "-").replace("–", "-")
 
-# Susun 1 baris Tab-Separated untuk langsung Ctrl+V ke Excel / Google Sheets
 hosts_joined = " / ".join(sd["host"] for sd in shifts_data)
 host_scores_joined = " / ".join(f"{sd['avg_score']:.2f}" for sd in shifts_data)
 excel_tsv_row = "\t".join([
