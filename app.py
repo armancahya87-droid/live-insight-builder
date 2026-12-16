@@ -1,4 +1,6 @@
+import base64
 import hmac
+import io
 import json
 import re
 import time
@@ -7,10 +9,10 @@ import streamlit as st
 from PIL import Image
 
 try:
-    from google import genai
-    HAS_GENAI = True
+    from groq import Groq
+    HAS_GROQ = True
 except ImportError:
-    HAS_GENAI = False
+    HAS_GROQ = False
 
 st.set_page_config(
     page_title="Live Insight Report Builder (TikTok & Shopee)",
@@ -438,7 +440,7 @@ def parse_shopee_product_text(raw_text: str) -> list[dict]:
 
 
 # ==========================================
-# AUTO-EXTRACT SCREENSHOT VIA GEMINI VISION
+# AUTO-EXTRACT SCREENSHOT VIA GROQ VISION
 # ==========================================
 
 TIKTOK_EXTRACTION_PROMPT = """
@@ -449,26 +451,26 @@ B. Screenshot TIKTOK LIVE CENTER (tema gelap/hitam dengan bagian "Key metrics", 
 
 ATURAN EKSTRAKSI KETAT (WAJIB DIPATUHI):
 1. DARI SCREENSHOT LIVE CENTER (TEMA GELAP):
-   - HANYA ambil angka dari label "Peak concurrent viewers" dan masukkan ke field "pcu".
-   - DILARANG KERAS mengambil Total views, Likes, Comments, Shares, Unique viewers, Average watch time, atau Average concurrent viewers dari screenshot tema gelap ini.
-   - Jika tidak ada screenshot tema gelap atau tidak ada label "Peak concurrent viewers", isi "pcu": "".
+  - HANYA ambil angka dari label "Peak concurrent viewers" dan masukkan ke field "pcu".
+  - DILARANG KERAS mengambil Total views, Likes, Comments, Shares, Unique viewers, Average watch time, atau Average concurrent viewers dari screenshot tema gelap ini.
+  - Jika tidak ada screenshot tema gelap atau tidak ada label "Peak concurrent viewers", isi "pcu": "".
 
 2. DARI SCREENSHOT SELLER CENTER (TEMA TERANG - SUMBER UTAMA SEMUA DATA LAIN):
-   - Pertahankan format angka persis seperti di layar (misal "34,532,924", "15.51M", "846.82K", "43s").
-   - Jangan mengarang angka yang tidak terlihat; isi "" jika tidak ada di gambar.
-   - "indirect_gmv": Isi dengan angka "Attributed GMV" dari screenshot Seller Center akhir/terbesar (nominal Rupiah penuh).
-   - "direct_gmv": Isi dengan angka "Est. GMV" dari screenshot Seller Center akhir/terbesar.
-   - "views": Ambil dari "Tayangan" / "Views" di Seller Center akhir/terbesar (ABAIKAN "Penonton" / "Viewers" / "Unique viewers").
-   - "avd": Ambil dari "Durasi tonton rata-rata" / "Average watch duration" di Seller Center (misal "43s").
-   - "likes", "comments", "shares": Ambil dari "Suka", "Komentar", "Bagikan" di Seller Center.
+  - Pertahankan format angka persis seperti di layar (misal "34,532,924", "15.51M", "846.82K", "43s").
+  - Jangan mengarang angka yang tidak terlihat; isi "" jika tidak ada di gambar.
+  - "indirect_gmv": Isi dengan angka "Attributed GMV" dari screenshot Seller Center akhir/terbesar (nominal Rupiah penuh).
+  - "direct_gmv": Isi dengan angka "Est. GMV" dari screenshot Seller Center akhir/terbesar.
+  - "views": Ambil dari "Tayangan" / "Views" di Seller Center akhir/terbesar (ABAIKAN "Penonton" / "Viewers" / "Unique viewers").
+  - "avd": Ambil dari "Durasi tonton rata-rata" / "Average watch duration" di Seller Center (misal "43s").
+  - "likes", "comments", "shares": Ambil dari "Suka", "Komentar", "Bagikan" di Seller Center.
 
 3. SNAPSHOT OVERVIEW PER SHIFT ("overview_snapshots"):
-   - Untuk setiap screenshot Overview Seller Center yang diunggah, ekstrak pasangan {"gmv": "<Attributed GMV>", "views": "<Tayangan/Views>"} ke dalam list "overview_snapshots".
+  - Untuk setiap screenshot Overview Seller Center yang diunggah, ekstrak pasangan {"gmv": "<Attributed GMV>", "views": "<Tayangan/Views>"} ke dalam list "overview_snapshots".
 
 4. TRAFFIC SOURCE & DEMOGRAFI (DARI SELLER CENTER):
-   - "fyf_*", "search_*", "other_*", "live_*": Ambil persentase GMV, Impressions/Tayangan produk, dan Views/Tayangan video.
-   - "viewer_*": Ambil dari bagian Penonton / Viewer Profile.
-   - "cust_*": Ambil dari bagian Pembeli / Customer Profile.
+  - "fyf_*", "search_*", "other_*", "live_*": Ambil persentase GMV, Impressions/Tayangan produk, dan Views/Tayangan video.
+  - "viewer_*": Ambil dari bagian Penonton / Viewer Profile.
+  - "cust_*": Ambil dari bagian Pembeli / Customer Profile.
 
 Keluarkan HANYA objek JSON murni tanpa markdown atau teks tambahan:
 {
@@ -506,38 +508,38 @@ User mengunggah gabungan screenshot dari Shopee Live Dashboard ("Performa Livest
 
 ATURAN PEMETAAN KETAT (WAJIB DIPATUHI):
 1. DARI SCREENSHOT "Performa Livestream - Realtime" DENGAN STATUS PESANAN = "Pesanan Siap Dikirim":
-   - "direct_gmv": Ambil angka besar "Penjualan (Rp)" (misal "966.480.871").
-   - "total_order": Ambil angka "Pesanan" (misal "642").
-   - "unit_sold": Ambil angka "Produk Terjual" (misal "658").
+  - "direct_gmv": Ambil angka besar "Penjualan (Rp)" (misal "966.480.871").
+  - "total_order": Ambil angka "Pesanan" (misal "642").
+  - "unit_sold": Ambil angka "Produk Terjual" (misal "658").
 
 2. DARI SCREENSHOT "Performa Livestream - Realtime" DENGAN STATUS PESANAN = "Pesanan Dibuat":
-   - "indirect_gmv": Ambil angka besar "Penjualan (Rp)" (misal "1.639.707.828").
-   - "views": Ambil angka "Dilihat" (misal "23.028").
-   - "pcu": Ambil angka "Penonton Tertinggi" (misal "274").
-   - "avd": Ambil "Durasi Rata-Rata Menonton" persis seperti tertulis (misal "00:04:18").
-   - "likes": Ambil angka "Likes" di kanan bawah (misal "1.820").
-   - "comments": Ambil angka total "Komentar" di panel oranye bawah (misal "2.569", ABAIKAN kotak "Komentar 1 menit terakhir").
-   - "shares": Ambil angka "Shares" di kanan bawah (misal "10").
-   - "shopee_ctr_pct": Ambil angka "Persentase Klik" tanpa tanda % (misal "109,4").
+  - "indirect_gmv": Ambil angka besar "Penjualan (Rp)" (misal "1.639.707.828").
+  - "views": Ambil angka "Dilihat" (misal "23.028").
+  - "pcu": Ambil angka "Penonton Tertinggi" (misal "274").
+  - "avd": Ambil "Durasi Rata-Rata Menonton" persis seperti tertulis (misal "00:04:18").
+  - "likes": Ambil angka "Likes" di kanan bawah (misal "1.820").
+  - "comments": Ambil angka total "Komentar" di panel oranye bawah (misal "2.569", ABAIKAN kotak "Komentar 1 menit terakhir").
+  - "shares": Ambil angka "Shares" di kanan bawah (misal "10").
+  - "shopee_ctr_pct": Ambil angka "Persentase Klik" tanpa tanda % (misal "109,4").
 
 3. SNAPSHOT OVERVIEW PER SHIFT ("overview_snapshots"):
-   - Jika ada beberapa screenshot "Pesanan Siap Dikirim" untuk checkpoint shift, ekstrak {"gmv": "<Penjualan Rp>", "views": "<Dilihat>"} untuk masing-masing screenshot ke list "overview_snapshots".
+  - Jika ada beberapa screenshot "Pesanan Siap Dikirim" untuk checkpoint shift, ekstrak {"gmv": "<Penjualan Rp>", "views": "<Dilihat>"} untuk masing-masing screenshot ke list "overview_snapshots".
 
 4. DARI SCREENSHOT "Sumber Menonton Livestream":
-   - "sh_traf_toko": Persentase "Toko"
-   - "sh_traf_live": Persentase "Tab Live & Video"
-   - "sh_traf_beranda": Persentase "Beranda"
-   - "sh_traf_riwayat": Persentase "Riwayat Pesanan Pembeli"
-   - "sh_traf_rekomendasi": Persentase "Rekomendasi"
-   - "sh_traf_lainnya": Persentase "Lainnya"
+  - "sh_traf_toko": Persentase "Toko"
+  - "sh_traf_live": Persentase "Tab Live & Video"
+  - "sh_traf_beranda": Persentase "Beranda"
+  - "sh_traf_riwayat": Persentase "Riwayat Pesanan Pembeli"
+  - "sh_traf_rekomendasi": Persentase "Rekomendasi"
+  - "sh_traf_lainnya": Persentase "Lainnya"
 
 5. DARI SCREENSHOT "Profil Penonton" & "Profil Pembeli":
-   - "sh_viewer_pengikut", "sh_viewer_non_pengikut", "sh_viewer_laki", "sh_viewer_perempuan", "sh_viewer_unknown" (isi "0" jika Tidak Diketahui tidak muncul).
-   - "sh_cust_pengikut", "sh_cust_non_pengikut", "sh_cust_laki", "sh_cust_perempuan", "sh_cust_unknown" (isi "0" jika Tidak Diketahui tidak muncul).
+  - "sh_viewer_pengikut", "sh_viewer_non_pengikut", "sh_viewer_laki", "sh_viewer_perempuan", "sh_viewer_unknown" (isi "0" jika Tidak Diketahui tidak muncul).
+  - "sh_cust_pengikut", "sh_cust_non_pengikut", "sh_cust_laki", "sh_cust_perempuan", "sh_cust_unknown" (isi "0" jika Tidak Diketahui tidak muncul).
 
 6. DARI SCREENSHOT "Iklan Live" (JIKA ADA):
-   - "ads_cost": Biaya / pengeluaran iklan live.
-   - "shopee_roas_dash": Angka ROAS dashboard iklan live tanpa huruf x.
+  - "ads_cost": Biaya / pengeluaran iklan live.
+  - "shopee_roas_dash": Angka ROAS dashboard iklan live tanpa huruf x.
 
 Keluarkan HANYA objek JSON murni tanpa markdown atau teks tambahan:
 {
@@ -575,34 +577,76 @@ Keluarkan HANYA objek JSON murni tanpa markdown atau teks tambahan:
 """
 
 
-def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
-    # Mendukung baik key Vertex AI Express (AQ.Ab8RN6...) maupun AI Studio (AIzaSy...)
-    if api_key.startswith("AQ."):
-        client = genai.Client(vertexai=True, api_key=api_key)
-    else:
-        client = genai.Client(api_key=api_key)
+def encode_image_b64(uploaded_file) -> str:
+    img = Image.open(uploaded_file).convert("RGB")
+    max_dim = 1600
+    if max(img.size) > max_dim:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    images = [Image.open(f) for f in uploaded_files]
+
+def merge_extracted_dicts(base: dict, incoming: dict) -> dict:
+    for k, v in incoming.items():
+        if k == "overview_snapshots":
+            if isinstance(v, list):
+                base.setdefault("overview_snapshots", []).extend(v)
+        elif v is not None and str(v).strip() != "":
+            if k in ("indirect_gmv", "direct_gmv", "views"):
+                if parse_num(v) >= parse_num(base.get(k, "")):
+                    base[k] = str(v).strip()
+            elif not base.get(k):
+                base[k] = str(v).strip()
+    return base
+
+
+def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
+    client = Groq(api_key=api_key)
     prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
 
-    last_err = None
-    for _ in range(3):
-        try:
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[prompt, *images],
-            )
-            raw_text = response.text.strip()
-            raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-            raw_text = re.sub(r"\s*```$", "", raw_text)
-            return json.loads(raw_text)
-        except Exception as e:
-            last_err = e
-            if "503" in str(e) or "UNAVAILABLE" in str(e):
-                time.sleep(4)
-                continue
-            raise e
-    raise last_err
+    # Groq Vision menerima maksimal 5 gambar per request; pecah per batch 4 gambar agar aman
+    batch_size = 4
+    merged_result = {"overview_snapshots": []}
+
+    for start_idx in range(0, len(uploaded_files), batch_size):
+        batch = uploaded_files[start_idx:start_idx + batch_size]
+        content_parts = [{"type": "text", "text": prompt}]
+        for f in batch:
+            f.seek(0)
+            b64 = encode_image_b64(f)
+            content_parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
+
+        last_err = None
+        for _ in range(3):
+            try:
+                response = client.chat.completions.create(
+                    model="meta-llama/llama-4-scout-17b-16e-instruct",
+                    messages=[{"role": "user", "content": content_parts}],
+                    temperature=0.0,
+                    max_tokens=2048,
+                    response_format={"type": "json_object"},
+                )
+                raw_text = response.choices[0].message.content.strip()
+                raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
+                raw_text = re.sub(r"\s*```$", "", raw_text)
+                parsed_batch = json.loads(raw_text)
+                merged_result = merge_extracted_dicts(merged_result, parsed_batch)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if "429" in str(e) or "503" in str(e) or "rate_limit" in str(e).lower():
+                    time.sleep(3)
+                    continue
+                raise e
+        if last_err:
+            raise last_err
+
+    return merged_result
 
 
 # ==========================================
@@ -788,22 +832,22 @@ for s_idx in range(1, 6):
 # SIDEBAR: API KEY (SECRETS / MANUAL) & PANDUAN
 # ==========================================
 
-secret_gemini_key = get_secret_safe("GEMINI_API_KEY")
+secret_api_key = get_secret_safe("GROQ_API_KEY") or get_secret_safe("GEMINI_API_KEY")
 
 with st.sidebar:
     st.markdown("### Pengaturan Auto-Extract")
-    if secret_gemini_key:
-        api_key = secret_gemini_key
-        st.success("Gemini API Key aktif dari Brankas Secrets.")
+    if secret_api_key:
+        api_key = secret_api_key
+        st.success("Groq Vision API Key aktif dari Brankas Secrets.")
     else:
         api_key = st.text_input(
-            "Gemini API Key (Opsional)",
+            "Groq API Key (gsk_...)",
             type="password",
             help="Isi jika belum disimpan di st.secrets.",
         )
 
     st.caption(
-        "Tabel produk di Bagian 4 berjalan 100% lokal tanpa API key dan kebal error 503."
+        "Tabel produk di Bagian 4 berjalan 100% lokal tanpa API key."
     )
     st.divider()
     st.markdown("### Ringkasan Mapping Data")
@@ -883,10 +927,10 @@ with st.expander(f"Upload Screenshot Dashboard {st.session_state['platform']}", 
         accept_multiple_files=True,
     )
     if st.button("Ekstrak Angka dari Screenshot", type="primary"):
-        if not HAS_GENAI:
-            st.error("Library google-genai belum terpasang. Jalankan: pip install google-genai")
+        if not HAS_GROQ:
+            st.error("Library groq belum terpasang. Pastikan 'groq' ada di requirements.txt")
         elif not api_key:
-            st.warning("Masukkan Gemini API Key di sidebar kiri (atau set di Secrets).")
+            st.warning("Masukkan Groq API Key (gsk_...) di sidebar kiri atau di Secrets.")
         elif not uploaded_imgs:
             st.warning("Pilih minimal 1 gambar screenshot dashboard terlebih dahulu.")
         else:
