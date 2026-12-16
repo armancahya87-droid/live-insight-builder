@@ -1,3 +1,4 @@
 streamlit
 pillow
-openai
+rapidocr-onnxruntime
+numpy
