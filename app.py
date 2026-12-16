@@ -1,18 +1,15 @@
-import base64
 import hmac
-import io
-import json
 import re
-import time
 from datetime import date
+import numpy as np
 import streamlit as st
 from PIL import Image
 
 try:
-    from openai import OpenAI
-    HAS_OPENAI = True
+    from rapidocr_onnxruntime import RapidOCR
+    HAS_OCR = True
 except ImportError:
-    HAS_OPENAI = False
+    HAS_OCR = False
 
 st.set_page_config(
     page_title="Live Insight Report Builder (TikTok & Shopee)",
@@ -440,151 +437,157 @@ def parse_shopee_product_text(raw_text: str) -> list[dict]:
 
 
 # ==========================================
-# AUTO-EXTRACT SCREENSHOT VIA OPENROUTER VISION (GRATIS)
+# AUTO-EXTRACT SCREENSHOT VIA LOCAL OCR (TANPA API KEY)
 # ==========================================
 
-TIKTOK_EXTRACTION_PROMPT = """
-Kamu adalah parser data dashboard TikTok Live.
-User mengunggah gabungan dua jenis screenshot:
-A. Screenshot TIKTOK SELLER CENTER (tema terang/putih, berisi Attributed GMV, Est. GMV, Tayangan/Views, Pesanan, Produk Terjual, Tayangan Produk/Impressions, Klik Produk, Suka/Likes, Komentar, Bagikan/Shares, Biaya Iklan/Ads Cost, Sumber Trafik, Profil Penonton/Pembeli, Daftar Produk).
-B. Screenshot TIKTOK LIVE CENTER (tema gelap/hitam dengan bagian "Key metrics", berisi Total views, Diamonds, Gifters, New followers, Comments, Likes, Shares, Unique viewers, Active watch viewers, Average watch time, Peak concurrent viewers, Average concurrent viewers).
-
-ATURAN EKSTRAKSI KETAT (WAJIB DIPATUHI):
-1. DARI SCREENSHOT LIVE CENTER (TEMA GELAP):
-  - HANYA ambil angka dari label "Peak concurrent viewers" dan masukkan ke field "pcu".
-  - DILARANG KERAS mengambil Total views, Likes, Comments, Shares, Unique viewers, Average watch time, atau Average concurrent viewers dari screenshot tema gelap ini.
-  - Jika tidak ada screenshot tema gelap atau tidak ada label "Peak concurrent viewers", isi "pcu": "".
-
-2. DARI SCREENSHOT SELLER CENTER (TEMA TERANG - SUMBER UTAMA SEMUA DATA LAIN):
-  - Pertahankan format angka persis seperti di layar (misal "34,532,924", "15.51M", "846.82K", "43s").
-  - Jangan mengarang angka yang tidak terlihat; isi "" jika tidak ada di gambar.
-  - "indirect_gmv": Isi dengan angka "Attributed GMV" dari screenshot Seller Center akhir/terbesar (nominal Rupiah penuh).
-  - "direct_gmv": Isi dengan angka "Est. GMV" dari screenshot Seller Center akhir/terbesar.
-  - "views": Ambil dari "Tayangan" / "Views" di Seller Center akhir/terbesar (ABAIKAN "Penonton" / "Viewers" / "Unique viewers").
-  - "avd": Ambil dari "Durasi tonton rata-rata" / "Average watch duration" di Seller Center (misal "43s").
-  - "likes", "comments", "shares": Ambil dari "Suka", "Komentar", "Bagikan" di Seller Center.
-
-3. SNAPSHOT OVERVIEW PER SHIFT ("overview_snapshots"):
-  - Untuk setiap screenshot Overview Seller Center yang diunggah, ekstrak pasangan {"gmv": "<Attributed GMV>", "views": "<Tayangan/Views>"} ke dalam list "overview_snapshots".
-
-4. TRAFFIC SOURCE & DEMOGRAFI (DARI SELLER CENTER):
-  - "fyf_*", "search_*", "other_*", "live_*": Ambil persentase GMV, Impressions/Tayangan produk, dan Views/Tayangan video.
-  - "viewer_*": Ambil dari bagian Penonton / Viewer Profile.
-  - "cust_*": Ambil dari bagian Pembeli / Customer Profile.
-
-Keluarkan HANYA objek JSON murni tanpa markdown atau teks tambahan:
-{
-  "pcu": "",
-  "indirect_gmv": "",
-  "direct_gmv": "",
-  "total_order": "",
-  "unit_sold": "",
-  "views": "",
-  "impressions": "",
-  "product_clicks": "",
-  "atc": "",
-  "avd": "",
-  "likes": "",
-  "comments": "",
-  "shares": "",
-  "ads_cost": "",
-  "overview_snapshots": [],
-  "fyf_gmv": "", "fyf_imp": "", "fyf_views": "",
-  "search_gmv": "", "search_imp": "", "search_views": "",
-  "other_gmv": "", "other_imp": "", "other_views": "",
-  "live_gmv": "", "live_imp": "", "live_views": "",
-  "viewer_followers": "", "viewer_non_followers": "",
-  "viewer_female": "", "viewer_male": "",
-  "viewer_age_18_24": "", "viewer_age_25_34": "", "viewer_age_34_plus": "",
-  "cust_followers": "", "cust_non_followers": "",
-  "cust_female": "", "cust_male": "",
-  "cust_age_18_24": "", "cust_age_25_34": "", "cust_age_34_plus": ""
-}
-"""
-
-SHOPEE_EXTRACTION_PROMPT = """
-Kamu adalah parser data dashboard Shopee Live Seller Center.
-User mengunggah gabungan screenshot dari Shopee Live Dashboard ("Performa Livestream - Realtime", "Sumber Menonton Livestream", "Profil Penonton", "Profil Pembeli", dan opsional "Iklan Live").
-
-ATURAN PEMETAAN KETAT (WAJIB DIPATUHI):
-1. DARI SCREENSHOT "Performa Livestream - Realtime" DENGAN STATUS PESANAN = "Pesanan Siap Dikirim":
-  - "direct_gmv": Ambil angka besar "Penjualan (Rp)" (misal "966.480.871").
-  - "total_order": Ambil angka "Pesanan" (misal "642").
-  - "unit_sold": Ambil angka "Produk Terjual" (misal "658").
-
-2. DARI SCREENSHOT "Performa Livestream - Realtime" DENGAN STATUS PESANAN = "Pesanan Dibuat":
-  - "indirect_gmv": Ambil angka besar "Penjualan (Rp)" (misal "1.639.707.828").
-  - "views": Ambil angka "Dilihat" (misal "23.028").
-  - "pcu": Ambil angka "Penonton Tertinggi" (misal "274").
-  - "avd": Ambil "Durasi Rata-Rata Menonton" persis seperti tertulis (misal "00:04:18").
-  - "likes": Ambil angka "Likes" di kanan bawah (misal "1.820").
-  - "comments": Ambil angka total "Komentar" di panel oranye bawah (misal "2.569", ABAIKAN kotak "Komentar 1 menit terakhir").
-  - "shares": Ambil angka "Shares" di kanan bawah (misal "10").
-  - "shopee_ctr_pct": Ambil angka "Persentase Klik" tanpa tanda % (misal "109,4").
-
-3. SNAPSHOT OVERVIEW PER SHIFT ("overview_snapshots"):
-  - Jika ada beberapa screenshot "Pesanan Siap Dikirim" untuk checkpoint shift, ekstrak {"gmv": "<Penjualan Rp>", "views": "<Dilihat>"} untuk masing-masing screenshot ke list "overview_snapshots".
-
-4. DARI SCREENSHOT "Sumber Menonton Livestream":
-  - "sh_traf_toko": Persentase "Toko"
-  - "sh_traf_live": Persentase "Tab Live & Video"
-  - "sh_traf_beranda": Persentase "Beranda"
-  - "sh_traf_riwayat": Persentase "Riwayat Pesanan Pembeli"
-  - "sh_traf_rekomendasi": Persentase "Rekomendasi"
-  - "sh_traf_lainnya": Persentase "Lainnya"
-
-5. DARI SCREENSHOT "Profil Penonton" & "Profil Pembeli":
-  - "sh_viewer_pengikut", "sh_viewer_non_pengikut", "sh_viewer_laki", "sh_viewer_perempuan", "sh_viewer_unknown" (isi "0" jika Tidak Diketahui tidak muncul).
-  - "sh_cust_pengikut", "sh_cust_non_pengikut", "sh_cust_laki", "sh_cust_perempuan", "sh_cust_unknown" (isi "0" jika Tidak Diketahui tidak muncul).
-
-6. DARI SCREENSHOT "Iklan Live" (JIKA ADA):
-  - "ads_cost": Biaya / pengeluaran iklan live.
-  - "shopee_roas_dash": Angka ROAS dashboard iklan live tanpa huruf x.
-
-Keluarkan HANYA objek JSON murni tanpa markdown atau teks tambahan:
-{
-  "direct_gmv": "",
-  "indirect_gmv": "",
-  "total_order": "",
-  "unit_sold": "",
-  "views": "",
-  "pcu": "",
-  "avd": "",
-  "likes": "",
-  "comments": "",
-  "shares": "",
-  "shopee_ctr_pct": "",
-  "ads_cost": "",
-  "shopee_roas_dash": "",
-  "overview_snapshots": [],
-  "sh_traf_toko": "",
-  "sh_traf_live": "",
-  "sh_traf_beranda": "",
-  "sh_traf_riwayat": "",
-  "sh_traf_rekomendasi": "",
-  "sh_traf_lainnya": "",
-  "sh_viewer_pengikut": "",
-  "sh_viewer_non_pengikut": "",
-  "sh_viewer_laki": "",
-  "sh_viewer_perempuan": "",
-  "sh_viewer_unknown": "",
-  "sh_cust_pengikut": "",
-  "sh_cust_non_pengikut": "",
-  "sh_cust_laki": "",
-  "sh_cust_perempuan": "",
-  "sh_cust_unknown": ""
-}
-"""
+@st.cache_resource
+def load_ocr_engine():
+    return RapidOCR()
 
 
-def encode_image_b64(uploaded_file) -> str:
+def read_image_lines(uploaded_file) -> list[str]:
+    uploaded_file.seek(0)
     img = Image.open(uploaded_file).convert("RGB")
-    max_dim = 1600
-    if max(img.size) > max_dim:
-        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
+    ocr = load_ocr_engine()
+    result, _ = ocr(np.array(img))
+    if not result:
+        return []
+    sorted_boxes = sorted(result, key=lambda item: (round(item[0][0][1] / 12), item[0][0][0]))
+    return [str(item[1]).strip() for item in sorted_boxes if str(item[1]).strip()]
+
+
+def find_value_near_label(lines: list[str], patterns: list[str], val_regex: str) -> str:
+    for idx, line in enumerate(lines):
+        if any(re.search(pat, line, flags=re.IGNORECASE) for pat in patterns):
+            candidates = [line] + lines[idx + 1 : idx + 4]
+            for cand in candidates:
+                m = re.search(val_regex, cand, flags=re.IGNORECASE)
+                if m:
+                    return m.group(1) if m.lastindex else m.group(0)
+    return ""
+
+
+def parse_tiktok_lines(lines: list[str]) -> dict:
+    full_text = "\n".join(lines)
+    is_dark_live_center = bool(
+        re.search(r"key\s*metrics|peak\s*concurrent\s*viewers", full_text, flags=re.IGNORECASE)
+    )
+
+    if is_dark_live_center:
+        pcu_val = find_value_near_label(lines, [r"peak\s*concurrent\s*viewers"], r"(\d[\d\.,]*)")
+        return {"pcu": pcu_val} if pcu_val else {}
+
+    data = {}
+    num_pat = r"((?:Rp\s*)?\d[\d\.,]*[KMkm]?)"
+    pct_pat = r"(\d[\d\.,]*)\s*%"
+
+    mapping = {
+        "indirect_gmv": [r"attributed\s*gmv"],
+        "direct_gmv": [r"est\.?\s*gmv"],
+        "total_order": [r"attributed\s*orders?", r"\bpesanan\b"],
+        "unit_sold": [r"attributed\s*item\s*sold", r"item\s*sold", r"produk\s*terjual"],
+        "views": [r"\bviews\b", r"\btayangan\b"],
+        "impressions": [r"\bimpressions\b", r"tayangan\s*produk"],
+        "product_clicks": [r"product\s*clicks?", r"klik\s*produk"],
+        "atc": [r"add\s*to\s*cart", r"\batc\b", r"tambah\s*ke\s*keranjang"],
+        "likes": [r"\blikes?\b", r"\bsuka\b"],
+        "comments": [r"\bcomments?\b", r"\bkomentar\b"],
+        "shares": [r"\bshares?\b", r"\bbagikan\b"],
+        "ads_cost": [r"ads\s*cost", r"biaya\s*iklan"],
+    }
+    for key, pats in mapping.items():
+        val = find_value_near_label(lines, pats, num_pat)
+        if val:
+            data[key] = re.sub(r"(?i)^rp\s*", "", val).strip()
+
+    avd_val = find_value_near_label(
+        lines,
+        [r"average\s*watch\s*duration", r"durasi\s*tonton\s*rata"],
+        r"(\d+\s*[smh](?:\s*\d+\s*s)?|\d{2}:\d{2}:\d{2})",
+    )
+    if avd_val:
+        data["avd"] = avd_val.replace(" ", "")
+
+    if data.get("indirect_gmv") and data.get("views"):
+        data["overview_snapshots"] = [{"gmv": data["indirect_gmv"], "views": data["views"]}]
+
+    foll = find_value_near_label(lines, [r"^followers$", r"^pengikut$"], pct_pat)
+    non_foll = find_value_near_label(lines, [r"non[\s-]*followers", r"non[\s-]*pengikut"], pct_pat)
+    fem = find_value_near_label(lines, [r"female", r"perempuan"], pct_pat)
+    male = find_value_near_label(lines, [r"\bmale\b", r"laki"], pct_pat)
+    if foll:
+        data["viewer_followers"] = foll
+    if non_foll:
+        data["viewer_non_followers"] = non_foll
+    if fem:
+        data["viewer_female"] = fem
+    if male:
+        data["viewer_male"] = male
+
+    return data
+
+
+def parse_shopee_lines(lines: list[str]) -> dict:
+    full_text = "\n".join(lines)
+    data = {}
+    num_pat = r"(\d[\d\.,]*)"
+    pct_pat = r"(\d[\d\.,]*)\s*%"
+
+    is_siap_dikirim = bool(re.search(r"pesanan\s*siap\s*dikirim", full_text, flags=re.IGNORECASE))
+    is_pesanan_dibuat = bool(re.search(r"pesanan\s*dibuat", full_text, flags=re.IGNORECASE))
+
+    gmv_val = find_value_near_label(lines, [r"penjualan\s*\(?rp\)?"], num_pat)
+    views_val = find_value_near_label(lines, [r"\bdilihat\b"], num_pat)
+
+    if is_siap_dikirim:
+        if gmv_val:
+            data["direct_gmv"] = gmv_val
+        ord_val = find_value_near_label(lines, [r"^pesanan$"], num_pat)
+        unit_val = find_value_near_label(lines, [r"produk\s*terjual"], num_pat)
+        if ord_val:
+            data["total_order"] = ord_val
+        if unit_val:
+            data["unit_sold"] = unit_val
+        if gmv_val:
+            data["overview_snapshots"] = [{"gmv": gmv_val, "views": views_val}]
+    elif is_pesanan_dibuat:
+        if gmv_val:
+            data["indirect_gmv"] = gmv_val
+        if views_val:
+            data["views"] = views_val
+        pcu_val = find_value_near_label(lines, [r"penonton\s*tertinggi"], num_pat)
+        avd_val = find_value_near_label(lines, [r"durasi\s*rata"], r"(\d{2}:\d{2}:\d{2})")
+        likes_val = find_value_near_label(lines, [r"\blikes\b"], num_pat)
+        comm_val = find_value_near_label(lines, [r"^komentar$"], num_pat)
+        shares_val = find_value_near_label(lines, [r"\bshares\b"], num_pat)
+        ctr_val = find_value_near_label(lines, [r"persentase\s*klik"], pct_pat)
+        if pcu_val:
+            data["pcu"] = pcu_val
+        if avd_val:
+            data["avd"] = avd_val
+        if likes_val:
+            data["likes"] = likes_val
+        if comm_val:
+            data["comments"] = comm_val
+        if shares_val:
+            data["shares"] = shares_val
+        if ctr_val:
+            data["shopee_ctr_pct"] = ctr_val
+
+    traf_map = {
+        "sh_traf_toko": [r"^toko$"],
+        "sh_traf_live": [r"tab\s*live"],
+        "sh_traf_beranda": [r"^beranda$"],
+        "sh_traf_riwayat": [r"riwayat\s*pesanan"],
+        "sh_traf_rekomendasi": [r"^rekomendasi$"],
+        "sh_traf_lainnya": [r"^lainnya$"],
+    }
+    for key, pats in traf_map.items():
+        v = find_value_near_label(lines, pats, pct_pat)
+        if v:
+            data[key] = v
+
+    return data
 
 
 def merge_extracted_dicts(base: dict, incoming: dict) -> dict:
@@ -601,109 +604,12 @@ def merge_extracted_dicts(base: dict, incoming: dict) -> dict:
     return base
 
 
-def get_live_openrouter_vision_models(client: OpenAI) -> list[str]:
-    try:
-        models_resp = client.models.list()
-        vision_free = []
-        for m in models_resp.data:
-            mid = getattr(m, "id", "")
-            if not mid.endswith(":free") or mid == "openrouter/free":
-                continue
-            raw_m = m.model_dump() if hasattr(m, "model_dump") else {}
-            arch = raw_m.get("architecture") or {}
-            input_mods = arch.get("input_modalities") or []
-            modality_str = str(arch.get("modality", "")).lower()
-            if "image" in input_mods or "image" in modality_str:
-                vision_free.append(mid)
-
-        # Prioritaskan model ukuran besar/kuat terlebih dahulu jika tersedia
-        priority_keywords = ("gemini", "qwen", "gemma", "mistral", "llama", "nemotron")
-        vision_free.sort(
-            key=lambda x: next(
-                (i for i, kw in enumerate(priority_keywords) if kw in x.lower()),
-                len(priority_keywords),
-            )
-        )
-        if vision_free:
-            return vision_free
-    except Exception:
-        pass
-
-    return [
-        "google/gemma-3-27b-it:free",
-        "mistralai/mistral-small-3.1-24b-instruct:free",
-        "nvidia/nemotron-nano-12b-v2-vl:free",
-        "qwen/qwen2.5-vl-72b-instruct:free",
-    ]
-
-
-def extract_from_images(api_key: str, uploaded_files: list, platform: str) -> dict:
-    client = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=api_key,
-    )
-    prompt = SHOPEE_EXTRACTION_PROMPT if platform == "Shopee" else TIKTOK_EXTRACTION_PROMPT
-    free_vision_models = get_live_openrouter_vision_models(client)
-
+def extract_from_images(uploaded_files: list, platform: str) -> dict:
     merged_result = {"overview_snapshots": []}
-    errors_log = []
-
     for f in uploaded_files:
-        f.seek(0)
-        b64 = encode_image_b64(f)
-        content_parts = [
-            {"type": "text", "text": prompt},
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-            },
-        ]
-
-        img_done = False
-        for model_name in free_vision_models:
-            for _ in range(2):
-                try:
-                    response = client.chat.completions.create(
-                        model=model_name,
-                        messages=[{"role": "user", "content": content_parts}],
-                        temperature=0.0,
-                        max_tokens=2048,
-                    )
-                    if not response.choices or not response.choices[0].message:
-                        errors_log.append(f"{model_name}: respons kosong")
-                        break
-                    msg_content = response.choices[0].message.content
-                    if not msg_content or not str(msg_content).strip():
-                        errors_log.append(f"{model_name}: teks kosong")
-                        break
-
-                    raw_text = str(msg_content).strip()
-                    raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-                    raw_text = re.sub(r"\s*```$", "", raw_text)
-                    match_json = re.search(r"\{.*\}", raw_text, flags=re.DOTALL)
-                    if not match_json:
-                        errors_log.append(f"{model_name}: bukan JSON")
-                        break
-
-                    parsed_single = json.loads(match_json.group(0))
-                    merged_result = merge_extracted_dicts(merged_result, parsed_single)
-                    img_done = True
-                    break
-                except Exception as e:
-                    err_msg = str(e)
-                    errors_log.append(f"{model_name}: {err_msg[:120]}")
-                    err_str = err_msg.lower()
-                    if "429" in err_str or "503" in err_str or "rate" in err_str:
-                        time.sleep(3)
-                        continue
-                    break
-            if img_done:
-                break
-
-        if not img_done:
-            detail = " | ".join(errors_log[-3:]) if errors_log else "Tidak ada model vision gratis yang merespons."
-            raise RuntimeError(f"Semua model vision gratis sedang sibuk/gagal ({detail})")
-
+        lines = read_image_lines(f)
+        parsed = parse_shopee_lines(lines) if platform == "Shopee" else parse_tiktok_lines(lines)
+        merged_result = merge_extracted_dicts(merged_result, parsed)
     return merged_result
 
 
@@ -887,35 +793,26 @@ for s_idx in range(1, 6):
 
 
 # ==========================================
-# SIDEBAR: API KEY (SECRETS / MANUAL) & PANDUAN
+# SIDEBAR: STATUS LOKAL & PANDUAN
 # ==========================================
 
-secret_api_key = get_secret_safe("OPENROUTER_API_KEY") or get_secret_safe("GEMINI_API_KEY")
-
 with st.sidebar:
-    st.markdown("### Pengaturan Auto-Extract")
-    if secret_api_key:
-        api_key = secret_api_key
-        st.success("OpenRouter Vision API Key aktif dari Brankas Secrets.")
+    st.markdown("### Status Ekstraksi Lokal")
+    if HAS_OCR:
+        st.success("RapidOCR lokal aktif (tanpa API key & tanpa batas kuota).")
     else:
-        api_key = st.text_input(
-            "OpenRouter API Key (sk-or-v1-...)",
-            type="password",
-            help="Isi jika belum disimpan di st.secrets.",
-        )
+        st.warning("RapidOCR belum terpasang. Pastikan 'rapidocr-onnxruntime' ada di requirements.txt.")
 
-    st.caption(
-        "Tabel produk di Bagian 4 berjalan 100% lokal tanpa API key."
-    )
+    st.caption("Tabel produk di Bagian 4 juga berjalan 100% lokal.")
     st.divider()
     st.markdown("### Ringkasan Mapping Data")
     st.markdown(
         "**TikTok:**\n"
-        "- `PCU`: Hanya dari *Peak concurrent viewers* (LIVE Center dark mode).\n"
-        "- Metrik lain & persentase: Seller Center.\n\n"
+        "- `PCU`: Dari *Peak concurrent viewers* (LIVE Center).\n"
+        "- Metrik lain: Seller Center.\n\n"
         "**Shopee:**\n"
-        "- `Pesanan Siap Dikirim` $\\rightarrow$ Direct GMV, Order, Unit Sold, GMV Shift.\n"
-        "- `Pesanan Dibuat` $\\rightarrow$ Indirect GMV, Views, PCU, AVD, Likes, Comments, Shares, CTR."
+        "- `Pesanan Siap Dikirim` -> Direct GMV, Order, Unit Sold, GMV Shift.\n"
+        "- `Pesanan Dibuat` -> Indirect GMV, Views, PCU, AVD, Likes, Comments, Shares, CTR."
     )
 
     if get_secret_safe("APP_PASSWORD"):
@@ -938,7 +835,7 @@ st.markdown(
     <div class="{banner_cls}">
         <span class="hero-badge">{badge_txt}</span>
         <h1>Live Insight Report Builder ({st.session_state['platform']})</h1>
-        <p>Ekstrak screenshot dashboard, auto-parse daftar produk, hitung selisih shift otomatis, dan salin laporan + baris Excel.</p>
+        <p>Ekstrak screenshot dashboard secara lokal, auto-parse daftar produk, hitung selisih shift otomatis, dan salin laporan + baris Excel.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -973,9 +870,9 @@ accent_1 = "#EE4D2D" if is_shopee else "#06B6D4"
 section_badge("1", f"Auto-Isi dari Screenshot Dashboard {st.session_state['platform']} (Opsional)", accent_1)
 
 upload_label = (
-    "Pilih screenshot Shopee Live (Pesanan Siap Dikirim, Pesanan Dibuat, Sumber Menonton, Profil Penonton/Pembeli, Iklan Live)"
+    "Pilih screenshot Shopee Live (Pesanan Siap Dikirim, Pesanan Dibuat, Sumber Menonton)"
     if is_shopee
-    else "Pilih screenshot TikTok (Overview Seller Center, PCU LIVE Center dark mode, Traffic Source, Demographics)"
+    else "Pilih screenshot TikTok (Overview Seller Center, PCU LIVE Center, Traffic Source, Demographics)"
 )
 
 with st.expander(f"Upload Screenshot Dashboard {st.session_state['platform']}", expanded=True):
@@ -985,16 +882,14 @@ with st.expander(f"Upload Screenshot Dashboard {st.session_state['platform']}", 
         accept_multiple_files=True,
     )
     if st.button("Ekstrak Angka dari Screenshot", type="primary"):
-        if not HAS_OPENAI:
-            st.error("Library openai belum terpasang. Pastikan 'openai' ada di requirements.txt")
-        elif not api_key:
-            st.warning("Masukkan OpenRouter API Key (sk-or-v1-...) di sidebar kiri atau di Secrets.")
+        if not HAS_OCR:
+            st.error("Library rapidocr-onnxruntime belum terpasang. Pastikan ada di requirements.txt dan lakukan Reboot app.")
         elif not uploaded_imgs:
             st.warning("Pilih minimal 1 gambar screenshot dashboard terlebih dahulu.")
         else:
-            with st.spinner("Membaca angka dari screenshot..."):
+            with st.spinner("Membaca angka dari screenshot secara lokal..."):
                 try:
-                    extracted = extract_from_images(api_key, uploaded_imgs, st.session_state["platform"])
+                    extracted = extract_from_images(uploaded_imgs, st.session_state["platform"])
 
                     for key, val in extracted.items():
                         if key == "overview_snapshots":
@@ -1028,7 +923,7 @@ with st.expander(f"Upload Screenshot Dashboard {st.session_state['platform']}", 
                         st.session_state["s2_gmv"] = str(unique_snaps[1].get("gmv", "")).strip()
                         st.session_state["s2_views"] = str(unique_snaps[1].get("views", "")).strip()
 
-                    st.session_state["extract_msg"] = "Ekstraksi selesai! Cek kembali angka di bawah sebelum salin laporan."
+                    st.session_state["extract_msg"] = "Ekstraksi lokal selesai! Cek kembali angka di bawah sebelum salin laporan."
                     st.rerun()
                 except Exception as e:
                     st.error(f"Gagal memproses gambar: {e}")
@@ -1113,8 +1008,8 @@ is_masuk_siang = st.session_state["mode_sesi"] == MODE_OPTIONS[1]
 
 if is_masuk_siang:
     st.info(
-        "Mode Masuk Siang aktif: Masukkan angka GMV & Views dari screenshot terakhir sebelum shift lu dimulai "
-        "(misal akhir shift host pagi). Selisih per shift, Total GMV/H, dan Total GPM otomatis dihitung setelah titik ini."
+        "Mode Masuk Siang aktif: Masukkan angka GMV & Views dari screenshot terakhir sebelum shift lu dimulai. "
+        "Selisih per shift, Total GMV/H, dan Total GPM otomatis dihitung setelah titik ini."
     )
     cp1, cp2 = st.columns(2)
     with cp1:
