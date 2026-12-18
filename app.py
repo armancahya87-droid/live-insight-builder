@@ -377,7 +377,7 @@ def parse_tiktok_product_text(raw_text: str) -> list[dict]:
             return False
         if t.endswith("%"):
             return True
-        if re.match(r"^(?i)rp\s*[\d\.,]+$", t):
+        if re.match(r"^rp\s*[\d\.,]+$", t, flags=re.IGNORECASE):
             return True
         if re.match(r"^[\d\.,]+(?:[kKmM])?$", t):
             return True
