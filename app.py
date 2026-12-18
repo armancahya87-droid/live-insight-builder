@@ -373,7 +373,7 @@ def parse_tiktok_product_text(raw_text: str) -> list[dict]:
         t = tok.strip()
         if not t or t.lower() in {"pinned", "unpinned", "active", "inactive", "sold out"}:
             return False
-        if re.match(r"^(?i)id:\s*\d+$", t):
+        if re.match(r"^id:\s*\d+$", t, flags=re.IGNORECASE):
             return False
         if t.endswith("%"):
             return True
