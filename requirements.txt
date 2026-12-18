@@ -1,4 +1,3 @@
 streamlit
 pillow
-rapidocr-onnxruntime
-numpy
+requests
