@@ -368,18 +368,44 @@ def parse_tiktok_product_text(raw_text: str) -> list[dict]:
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     items = []
     i = 0
+
+    def is_metric_token(tok: str) -> bool:
+        t = tok.strip()
+        if not t or t.lower() in {"pinned", "unpinned", "active", "inactive", "sold out"}:
+            return False
+        if re.match(r"^(?i)id:\s*\d+$", t):
+            return False
+        if t.endswith("%"):
+            return True
+        if re.match(r"^(?i)rp\s*[\d\.,]+$", t):
+            return True
+        if re.match(r"^[\d\.,]+(?:[kKmM])?$", t):
+            return True
+        return False
+
     while i < len(lines):
         if re.match(r"^ID:\s*\d+$", lines[i], flags=re.IGNORECASE) and i >= 1:
             name = lines[i - 1]
             j = i + 1
-            while j < len(lines) and not re.search(r"\d", lines[j]):
+            while j < len(lines) and not is_metric_token(lines[j]):
                 j += 1
-            if j + 6 < len(lines):
-                gmv = parse_num(lines[j])
-                imp = parse_num(lines[j + 1])
-                atc = parse_num(lines[j + 3])
-                sold = parse_num(lines[j + 5])
-                clicks = parse_num(lines[j + 6])
+
+            vals = []
+            while j < len(lines) and len(vals) < 8:
+                tok = lines[j]
+                if re.match(r"^ID:\s*\d+$", tok, flags=re.IGNORECASE):
+                    break
+                if is_metric_token(tok):
+                    vals.append(tok)
+                j += 1
+
+            if len(vals) >= 7:
+                imp = parse_num(vals[0])
+                clicks = parse_num(vals[1])
+                atc = parse_num(vals[3])
+                gmv = parse_num(vals[4])
+                sold = parse_num(vals[6])
+
                 items.append({
                     "name": name,
                     "gmv": gmv,
@@ -388,9 +414,10 @@ def parse_tiktok_product_text(raw_text: str) -> list[dict]:
                     "sold": sold,
                     "clicks": clicks,
                 })
-                i = j + 7
+                i = j
                 continue
         i += 1
+
     return items
 
 
