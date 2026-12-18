@@ -10,10 +10,8 @@ from PIL import Image
 
 st.set_page_config(page_title="Live Insight Report Builder", page_icon="📊", layout="wide")
 
-GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-]
+GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
 BULAN_ID = {
     1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni",
     7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember",
@@ -65,6 +63,8 @@ def parse_num(val) -> float:
 
 def fmt_rp(n: float) -> str:
     return f"{round(n):,}".replace(",", ".")
+
+
 def list_gemini_models(api_key: str) -> list[str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     try:
@@ -82,13 +82,15 @@ def list_gemini_models(api_key: str) -> list[str]:
     except Exception:
         return []
 
+
 def extract_gemini(api_key: str, files: list, platform: str) -> dict:
-   discovered = list_gemini_models(api_key)
+    discovered = list_gemini_models(api_key)
     models_to_try = []
     for m in GEMINI_MODELS + discovered:
         if m and m not in models_to_try:
             models_to_try.append(m)
-            prompt = (
+
+    prompt = (
         f"Baca screenshot dashboard {platform} Live ini. Kembalikan HANYA JSON valid tanpa teks lain "
         "dengan kunci: indirect_gmv, direct_gmv, total_order, unit_sold, views, pcu, avd, likes, comments, shares, ads_cost. "
         "Jika tidak terlihat, isi string kosong."
@@ -104,9 +106,13 @@ def extract_gemini(api_key: str, files: list, platform: str) -> dict:
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}})
 
     last_err = ""
-    for model in GEMINI_MODELS:
+    for model in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        r = requests.post(url, json={"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"}}, timeout=60)
+        r = requests.post(
+            url,
+            json={"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"}},
+            timeout=60,
+        )
         if r.status_code == 429:
             last_err = f"{model} kena batas kuota (429)"
             continue
