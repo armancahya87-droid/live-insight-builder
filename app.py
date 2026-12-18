@@ -10,8 +10,10 @@ from PIL import Image
 
 st.set_page_config(page_title="Live Insight Report Builder", page_icon="📊", layout="wide")
 
-GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
-
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
 BULAN_ID = {
     1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni",
     7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember",
@@ -63,10 +65,30 @@ def parse_num(val) -> float:
 
 def fmt_rp(n: float) -> str:
     return f"{round(n):,}".replace(",", ".")
-
+def list_gemini_models(api_key: str) -> list[str]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        r = requests.get(url, timeout=20)
+        if not r.ok:
+            return []
+        models = r.json().get("models", [])
+        names = []
+        for m in models:
+            name = str(m.get("name", "")).replace("models/", "")
+            methods = m.get("supportedGenerationMethods", [])
+            if "generateContent" in methods and "flash" in name and "image" not in name and "tts" not in name:
+                names.append(name)
+        return names
+    except Exception:
+        return []
 
 def extract_gemini(api_key: str, files: list, platform: str) -> dict:
-    prompt = (
+   discovered = list_gemini_models(api_key)
+    models_to_try = []
+    for m in GEMINI_MODELS + discovered:
+        if m and m not in models_to_try:
+            models_to_try.append(m)
+            prompt = (
         f"Baca screenshot dashboard {platform} Live ini. Kembalikan HANYA JSON valid tanpa teks lain "
         "dengan kunci: indirect_gmv, direct_gmv, total_order, unit_sold, views, pcu, avd, likes, comments, shares, ads_cost. "
         "Jika tidak terlihat, isi string kosong."
