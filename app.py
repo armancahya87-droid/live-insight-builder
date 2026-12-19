@@ -240,7 +240,66 @@ BULAN_ID = {
 def format_tanggal_id(d: date) -> str:
     return f"{d.day} {BULAN_ID[d.month]} {d.year}"
 
+# === AUTO FORMAT ANGKA (TARUH DI ATAS, SEBELUM FORM) ===
+import re
 
+def _to_float_id(val) -> float:
+    """Ubah teks angka (4021200, Rp4.021.200, 5.14M, 5,02%) jadi angka murni."""
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().lower()
+    if not s or s in {"-", "n/a", "null"}:
+        return 0.0
+    mult = 1.0
+    m = re.search(r"([kmb])$", s)
+    if m:
+        mult = {"k": 1_000.0, "m": 1_000_000.0, "b": 1_000_000_000.0}[m.group(1)]
+        s = s[:-1].strip()
+    s = re.sub(r"[^\d.,-]", "", s)
+    if not s:
+        return 0.0
+    if "." in s and "," in s:
+        s = s.replace(",", "") if s.rfind(".") > s.rfind(",") else s.replace(".", "").replace(",", ".")
+    elif "." in s and len(s.split(".")[-1]) == 3 and len(s.split(".")) > 1:
+        s = s.replace(".", "")
+    elif "," in s:
+        parts = s.split(",")
+        s = s.replace(",", "") if (len(parts[-1]) == 3 and len(parts) > 1) else s.replace(",", ".")
+    try:
+        return float(s) * mult
+    except ValueError:
+        return 0.0
+
+def fmt_rp(val, pakai_rp: bool = True) -> str:
+    n = int(round(_to_float_id(val)))
+    hasil = f"{n:,}".replace(",", ".")
+    return f"Rp{hasil}" if pakai_rp else hasil
+
+def fmt_bulat(val) -> str:
+    return f"{int(round(_to_float_id(val))):,}".replace(",", ".")
+
+def fmt_persen(val, desimal: int = 2) -> str:
+    s = str(val).replace("%", "").strip().replace(",", ".")
+    try:
+        num = float(s)
+    except ValueError:
+        num = _to_float_id(val)
+    return f"{num:.{desimal}f}%".replace(".", ",")
+
+def fmt_roas(val, desimal: int = 2) -> str:
+    return f"{_to_float_id(val):.{desimal}f}x".replace(".", ",")
+
+def auto_rp(key: str):
+    raw = st.session_state.get(key, "")
+    if str(raw).strip():
+        st.session_state[key] = fmt_rp(raw)
+
+def auto_bulat(key: str):
+    raw = st.session_state.get(key, "")
+    if str(raw).strip():
+        st.session_state[key] = fmt_bulat(raw)
 def parse_num(val, is_percentage: bool = False) -> float:
     if val is None:
         return 0.0
